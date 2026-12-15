@@ -5,15 +5,18 @@ Two jobs:
 1. mask-existing  — take the 4 real screenshots already captured from the delivery
    bundle (which show case codes like "CLINIC_0001_data") and paint over the case
    codes with generic "範例 CT N" labels, then save them into docs/img/.
-2. capture-new    — drive the actual annotation server with Playwright and take one
-   additional screenshot (marking a landmark as "看不到") that the 4 existing shots
-   don't cover. Before every screenshot it renames case labels in the DOM and then
-   runs a leak guard that aborts the capture if any case code / local path slips
-   through (use --skip-rename to sabotage-test that guard).
+2. capture-new    — drive the actual annotation server with Playwright and retake
+   step04_mark_not_visible.png (marking a landmark as "看不到"; left list + axial view).
+3. capture-export — place a few points, click "匯出全部 (.zip)" (download saved to a
+   directory outside the repo), and shoot step06_export.png.
+   Before every screenshot it renames case labels in the DOM and then runs a leak guard
+   that aborts the capture if any case code / local path slips through (use --skip-rename
+   to sabotage-test that guard).
 
 Usage:
     python tools/capture_readme_shots.py mask-existing
     python tools/capture_readme_shots.py capture-new --url http://127.0.0.1:8877/
+    python tools/capture_readme_shots.py capture-export --url http://127.0.0.1:8877/
     python tools/capture_readme_shots.py capture-new --url http://127.0.0.1:8877/ --skip-rename  # sabotage test
 """
 from __future__ import annotations
@@ -54,6 +57,11 @@ OPTION_RECTS = [
 ]
 OPTION_BG = [(25, 103, 210), (255, 255, 255), (255, 255, 255)]
 OPTION_FG = [(255, 255, 255), (20, 20, 20), (20, 20, 20)]
+
+# Clip regions (CSS px) for the in-app screenshots.
+NV_CLIP = {"x": 0, "y": 40, "width": 580, "height": 420}      # left landmark list + axial view
+EXPORT_CLIP = {"x": 0, "y": 40, "width": 640, "height": 760}  # side panel (export buttons) + status line
+DEFAULT_DOWNLOAD_DIR = Path("/private/tmp/annot_shots_out")
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
@@ -106,12 +114,13 @@ def mask_existing() -> list[Path]:
     im.save(dst, optimize=True)
     written.append(dst)
 
-    # step05: reopen a finished case (8/8 complete) — also shows the export buttons
+    # step05: reopen a finished case (8/8 complete). This shot shows "all done",
+    # NOT the export action itself — that is step06_export.png (capture-export).
     src = SOURCE_DIR / "step09_reopen.png"
     im = Image.open(src).convert("RGB")
     _draw_label(im, HEADER_RECT, HEADER_BG, HEADER_FG, "範例 CT 1", 12)
     _draw_label(im, SELECT_RECT, SELECT_BG, SELECT_FG, "範例 CT 1 (8/8・完成)", 13)
-    dst = OUT_DIR / "step05_export_done.png"
+    dst = OUT_DIR / "step05_all_done.png"
     im.save(dst, optimize=True)
     written.append(dst)
 
@@ -192,7 +201,60 @@ def capture_new(url: str, out_path: Path, skip_rename: bool) -> int:
             print(f"LEAK GUARD TRIPPED: matched {hit!r} — screenshot aborted", file=sys.stderr)
             return 1
 
-        page.screenshot(path=str(out_path), clip={"x": 0, "y": 0, "width": 230, "height": 300})
+        # covers the left landmark list (with the 看不到 mark) and the axial view
+        page.screenshot(path=str(out_path), clip=NV_CLIP)
+        browser.close()
+    print(f"wrote {out_path}")
+    return 0
+
+
+def capture_export(url: str, out_path: Path, download_dir: Path, skip_rename: bool) -> int:
+    """Place a few points on the example CT, click 匯出全部 (.zip), and shoot the result.
+
+    The download is saved to download_dir (outside the repo) and its name is printed so the
+    README can quote the real format. The leak guard runs before the screenshot is taken.
+    """
+    from playwright.sync_api import sync_playwright
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    download_dir.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 800})
+        page.goto(url, wait_until="networkidle")
+        page.wait_for_timeout(500)
+
+        axial = page.locator('.view[data-view="axial"] .stage')
+        box = axial.bounding_box()
+        for lm, (fx, fy) in (("L_ASIS", (0.30, 0.45)), ("PUBIC_SYMPHYSIS", (0.55, 0.62)), ("R_TEARDROP", (0.42, 0.80))):
+            page.click(f"#lmList li:has-text('{lm}') button")
+            page.mouse.click(box["x"] + box["width"] * fx, box["y"] + box["height"] * fy)
+            page.wait_for_timeout(250)
+
+        if not skip_rename:
+            page.evaluate(RENAME_JS)
+            page.wait_for_timeout(100)
+
+        with page.expect_download() as dl_info:
+            page.click("text=匯出全部 (.zip)")
+        download = dl_info.value
+        saved = download_dir / download.suggested_filename
+        download.save_as(str(saved))
+        print(f"downloaded {saved.name}")
+
+        if not skip_rename:
+            page.evaluate(RENAME_JS)
+            page.wait_for_timeout(200)
+
+        blob = page.evaluate(LEAK_SCAN_JS)
+        hit = _check_leak(blob)
+        if hit:
+            browser.close()
+            print(f"LEAK GUARD TRIPPED: matched {hit!r} — screenshot aborted", file=sys.stderr)
+            return 1
+
+        # side panel with the export buttons + the status line below the views
+        page.screenshot(path=str(out_path), clip=EXPORT_CLIP)
         browser.close()
     print(f"wrote {out_path}")
     return 0
@@ -206,6 +268,11 @@ def main(argv=None) -> int:
     cn.add_argument("--url", required=True)
     cn.add_argument("--out", type=Path, default=OUT_DIR / "step04_mark_not_visible.png")
     cn.add_argument("--skip-rename", action="store_true", help="sabotage test: skip renaming to verify the leak guard trips")
+    ce = sub.add_parser("capture-export")
+    ce.add_argument("--url", required=True)
+    ce.add_argument("--out", type=Path, default=OUT_DIR / "step06_export.png")
+    ce.add_argument("--download-dir", type=Path, default=DEFAULT_DOWNLOAD_DIR)
+    ce.add_argument("--skip-rename", action="store_true", help="sabotage test: skip renaming to verify the leak guard trips")
     args = ap.parse_args(argv)
 
     if args.cmd == "mask-existing":
@@ -214,6 +281,8 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "capture-new":
         return capture_new(args.url, args.out, args.skip_rename)
+    if args.cmd == "capture-export":
+        return capture_export(args.url, args.out, args.download_dir, args.skip_rename)
     return 1
 
 
